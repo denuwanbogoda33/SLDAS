@@ -1,10 +1,10 @@
 """SLDAS — Sri Lankan Atmospheric Alert System.
 
 Dependencies: pip install PyQt5 requests
-Optional AI: set DEEPSEEK_API_KEY in the environment (do not hard-code keys).
+Free local AI (optional): install Ollama, then run `ollama pull qwen2.5:3b`.
+Ollama runs on localhost and does not require an API key or paid AI service.
 """
 
-import html
 import json
 import os
 import sys
@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 
 import requests
-from PyQt5.QtCore import QThread, pyqtSignal, Qt
+from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPushButton, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
@@ -31,7 +31,7 @@ URLS = {
 NOW_URL = f"{BASE}/weather/public/now"
 DEFAULT_LAT, DEFAULT_LON = 6.84400, 80.00240
 HTTP = requests.Session()
-HTTP.headers.update({"User-Agent": "SLDAS/2.0 (public weather client)", "Accept": "application/json, application/xml, text/xml, */*"})
+HTTP.headers.update({"User-Agent": "SLDAS/2.1 (public weather client)", "Accept": "application/json, application/xml, text/xml, */*"})
 
 
 def fetch_json(url, params=None):
@@ -39,7 +39,7 @@ def fetch_json(url, params=None):
     response.raise_for_status()
     try:
         return response.json()
-    except (requests.exceptions.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
         raise ValueError(f"Expected JSON from {response.url}; got {response.headers.get('Content-Type', 'unknown content type')}") from exc
 
 
@@ -49,37 +49,23 @@ def fetch_rss(url):
     root = ET.fromstring(response.content)
     items = []
     for item in root.findall(".//item"):
-        items.append({
-            "title": item.findtext("title", ""),
-            "description": item.findtext("description", ""),
-            "link": item.findtext("link", ""),
-            "pubDate": item.findtext("pubDate", ""),
-        })
-    # CAP feeds may be Atom-like; keep a useful fallback instead of crashing.
+        items.append({"title": item.findtext("title", ""), "description": item.findtext("description", ""), "link": item.findtext("link", ""), "pubDate": item.findtext("pubDate", "")})
     if not items:
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         for entry in root.findall(".//atom:entry", ns):
             link = entry.find("atom:link", ns)
-            items.append({
-                "title": entry.findtext("atom:title", "", ns),
-                "description": entry.findtext("atom:summary", "", ns),
-                "link": link.get("href", "") if link is not None else "",
-                "pubDate": entry.findtext("atom:updated", "", ns),
-            })
+            items.append({"title": entry.findtext("atom:title", "", ns), "description": entry.findtext("atom:summary", "", ns), "link": link.get("href", "") if link is not None else "", "pubDate": entry.findtext("atom:updated", "", ns)})
     return items
 
 
 def pretty(value, limit=30000):
-    """Render unknown/upgraded API schemas without assuming a fixed shape."""
     if value is None:
         return "No data returned."
     try:
         text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
     except (TypeError, ValueError):
         text = str(value)
-    if len(text) > limit:
-        text = text[:limit] + "\n\n… (display truncated)"
-    return text
+    return text if len(text) <= limit else text[:limit] + "\n\n… (display truncated)"
 
 
 class DataWorker(QThread):
@@ -119,34 +105,33 @@ class AIWorker(QThread):
     succeeded = pyqtSignal(str)
     failed = pyqtSignal(str)
 
-    def __init__(self, prompt, api_key, model, parent=None):
+    def __init__(self, prompt, model, parent=None):
         super().__init__(parent)
-        self.prompt, self.api_key, self.model = prompt, api_key, model
+        self.prompt, self.model = prompt, model
 
     def run(self):
-        if not self.api_key:
-            self.failed.emit("No DeepSeek key configured. Set DEEPSEEK_API_KEY or enter a key in Settings.")
-            return
         try:
-            response = HTTP.post(
-                "https://api.deepseek.com/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+            # Ollama's local HTTP API: no API key, subscription, or cloud request.
+            response = requests.post(
+                "http://127.0.0.1:11434/api/chat",
                 json={
                     "model": self.model,
+                    "stream": False,
                     "messages": [
                         {"role": "system", "content": "You are a cautious weather-information assistant. Use only supplied official data. Do not invent warnings, forecasts, or certainty. Clearly say when data is missing, and direct people to follow official Sri Lankan authorities for emergencies."},
                         {"role": "user", "content": self.prompt},
                     ],
-                    "temperature": 0.2,
+                    "options": {"temperature": 0.2},
                 },
-                timeout=(8, 60),
+                timeout=(5, 180),
             )
             response.raise_for_status()
-            body = response.json()
-            content = body["choices"][0]["message"]["content"]
+            content = response.json().get("message", {}).get("content", "")
             if not isinstance(content, str) or not content.strip():
-                raise ValueError("DeepSeek returned an empty answer.")
+                raise ValueError("Ollama returned an empty answer. Check that the selected model is installed.")
             self.succeeded.emit(content.strip())
+        except requests.exceptions.ConnectionError:
+            self.failed.emit("Cannot connect to Ollama at http://127.0.0.1:11434. Install/start Ollama, then run `ollama pull qwen2.5:3b`.")
         except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
@@ -159,7 +144,6 @@ class SLDAS(QMainWindow):
         self.data = {}
         self.data_worker = None
         self.ai_worker = None
-        self.api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
 
         root = QWidget()
         outer = QVBoxLayout(root)
@@ -179,11 +163,7 @@ class SLDAS(QMainWindow):
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs)
         self.views = {}
-        for key, label in [
-            ("overview", "Overview"), ("warnings", "Warnings / CAP"),
-            ("forecast", "Official forecast"), ("observations", "Stations"),
-            ("other", "Settings & NWP"), ("ai", "DeepSeek AI"),
-        ]:
+        for key, label in [("overview", "Overview"), ("warnings", "Warnings / CAP"), ("forecast", "Official forecast"), ("observations", "Stations"), ("other", "Settings & NWP"), ("ai", "Free local AI")]:
             page = QWidget()
             layout = QVBoxLayout(page)
             view = QTextEdit()
@@ -199,26 +179,21 @@ class SLDAS(QMainWindow):
         self.refresh()
 
     def setup_ai_tab(self):
-        page = self.tabs.widget(5)
-        layout = page.layout()
-        bar = QHBoxLayout()
+        layout = self.tabs.widget(5).layout()
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Free local Ollama model:"))
         self.model = QComboBox()
-        self.model.addItems(["deepseek-chat", "deepseek-reasoner"])
-        bar.addWidget(QLabel("Model:"))
-        bar.addWidget(self.model)
-        self.key_input = QLineEdit(self.api_key)
-        self.key_input.setEchoMode(QLineEdit.Password)
-        self.key_input.setPlaceholderText("DeepSeek API key (or set DEEPSEEK_API_KEY)")
-        self.key_input.setToolTip("Key is used in memory only and is not saved to disk.")
-        bar.addWidget(self.key_input, 1)
-        layout.insertLayout(0, bar)
+        self.model.setEditable(True)
+        self.model.addItems(["qwen2.5:3b", "llama3.2:3b", "gemma3:4b"])
+        row.addWidget(self.model, 1)
+        layout.insertLayout(0, row)
         self.ai_question = QLineEdit()
         self.ai_question.setPlaceholderText("Ask about the latest official weather data…")
         layout.insertWidget(1, self.ai_question)
-        self.ai_button = QPushButton("Ask DeepSeek")
+        self.ai_button = QPushButton("Ask local AI")
         self.ai_button.clicked.connect(self.ask_ai)
         layout.insertWidget(2, self.ai_button)
-        self.views["ai"].setPlainText("AI answers are generated from the currently loaded official API responses. Verify urgent advice with official alerts.")
+        self.views["ai"].setPlainText("Free, local AI via Ollama. Install Ollama and run `ollama pull qwen2.5:3b`. The model runs on your computer; no API key or paid cloud AI is used. Weather data is still fetched from the Department of Meteorology.")
 
     def refresh(self):
         if self.data_worker and self.data_worker.isRunning():
@@ -235,17 +210,9 @@ class SLDAS(QMainWindow):
         self.data = data
         errors = data.get("_errors", {})
         self.status.setText(f"Updated {data.get('_fetched_at', '')} | {len(errors)} endpoint error(s)")
-        now_text = pretty(data.get("now"))
-        warning_text = pretty(data.get("warnings"))
-        announcement = pretty(data.get("announcement"))
-        self.views["overview"].setPlainText(
-            "OFFICIAL ANNOUNCEMENT\n" + announcement +
-            "\n\nCURRENT CONDITIONS (6.84400, 80.00240)\n" + now_text +
-            "\n\nACTIVE PUBLIC WARNINGS\n" + warning_text +
-            "\n\nRefresh time: " + data.get("_fetched_at", "")
-        )
-        rss = data.get("rss", [])
-        self.views["warnings"].setPlainText("PUBLIC WARNINGS API\n" + warning_text + "\n\nCAP RSS FEED\n" + pretty(rss))
+        now_text, warning_text = pretty(data.get("now")), pretty(data.get("warnings"))
+        self.views["overview"].setPlainText("OFFICIAL ANNOUNCEMENT\n" + pretty(data.get("announcement")) + "\n\nCURRENT CONDITIONS (6.84400, 80.00240)\n" + now_text + "\n\nACTIVE PUBLIC WARNINGS\n" + warning_text + "\n\nRefresh time: " + data.get("_fetched_at", ""))
+        self.views["warnings"].setPlainText("PUBLIC WARNINGS API\n" + warning_text + "\n\nCAP RSS FEED\n" + pretty(data.get("rss", [])))
         self.views["forecast"].setPlainText(pretty(data.get("forecast")))
         self.views["observations"].setPlainText("STATIONS NOW\n" + pretty(data.get("stations_now")) + "\n\nLOCAL CURRENT WEATHER\n" + now_text)
         self.views["other"].setPlainText("SETTINGS\n" + pretty(data.get("settings")) + "\n\nNWP STATIONS\n" + pretty(data.get("nwp_stations")))
@@ -263,23 +230,15 @@ class SLDAS(QMainWindow):
             return
         if self.ai_worker and self.ai_worker.isRunning():
             return
-        # Send only relevant public feed data; omit settings and API errors.
         context = {key: self.data.get(key) for key in ("warnings", "announcement", "now", "stations_now", "forecast", "rss") if key in self.data}
         prompt = "Official Sri Lankan weather data, as received (JSON):\n" + pretty(context, 18000) + "\n\nQuestion: " + question
-        key = self.key_input.text().strip() or os.getenv("DEEPSEEK_API_KEY", "").strip()
         self.ai_button.setEnabled(False)
-        self.views["ai"].setPlainText("Asking DeepSeek…")
-        self.ai_worker = AIWorker(prompt, key, self.model.currentText(), self)
-        self.ai_worker.succeeded.connect(self.ai_succeeded)
-        self.ai_worker.failed.connect(self.ai_failed)
+        self.views["ai"].setPlainText("Asking your local Ollama model…")
+        self.ai_worker = AIWorker(prompt, self.model.currentText().strip(), self)
+        self.ai_worker.succeeded.connect(lambda text: self.views["ai"].setPlainText(text))
+        self.ai_worker.failed.connect(lambda message: self.views["ai"].setPlainText("Local AI request failed:\n" + message))
         self.ai_worker.finished.connect(lambda: self.ai_button.setEnabled(True))
         self.ai_worker.start()
-
-    def ai_succeeded(self, text):
-        self.views["ai"].setPlainText(text)
-
-    def ai_failed(self, message):
-        self.views["ai"].setPlainText("DeepSeek request failed:\n" + message + "\n\nCheck the key, model availability, network, and DeepSeek account quota.")
 
 
 def main():
